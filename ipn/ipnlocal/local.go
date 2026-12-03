@@ -1916,8 +1916,34 @@ func (b *LocalBackend) SetControlClientStatus(c controlclient.Client, st control
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.setControlClientStatusLocked(c, st)
+	prefs, ok := b.setControlClientStatusPrefsLocked(c, st)
+	if !ok {
+		b.mu.Unlock()
+		return
+	}
+	if st.NetMap != nil && b.tkaNeedsSyncLocked(st.NetMap) {
+		// TKA sync does network RPCs, which must not be done while
+		// holding b.mu. Nothing computed above carries across this
+		// unlock; [LocalBackend.setControlClientStatusNetmapLocked]
+		// starts fresh from the current state.
+		//
+		// TODO(bradfitz): when TKA moves to feature/tailnetlock, replace
+		// this with an ipnext hook called without b.mu, taking narrow
+		// inputs (TKA enabled, TKA head, node key) rather than the netmap.
+		b.mu.Unlock()
+		if err := b.tkaSyncIfNeeded(st.NetMap, prefs); err != nil {
+			// The netmap is still applied below. If the sync failed or was
+			// abandoned (such as with [errTKAStateChanged] after a
+			// concurrent TailnetLockForceLocalDisable), the netmap is
+			// still the latest one from control for this profile, and it
+			// is filtered against whatever b.tka is now. A profile switch
+			// or logout replaces b.cc, which the netmap half checks.
+			b.logf("[v1] TKA sync error: %v", err)
+		}
+		b.mu.Lock()
+	}
+	b.setControlClientStatusNetmapLocked(c, st)
+	b.mu.Unlock()
 }
 
 // nodeRemovedWarnable is set while control says this node has been deleted.
@@ -1944,18 +1970,35 @@ func (b *LocalBackend) setNodeRemovedLocked(removed bool) {
 	}
 }
 
-// setControlClientStatusLocked is the locked version of SetControlClientStatus.
+// setControlClientStatusLocked is like [LocalBackend.SetControlClientStatus]
+// but never releases b.mu, so it does not sync TKA state with control.
+// It is used for statuses that don't come from a live map poll: a cached
+// netmap loaded at startup and netmap expiry re-runs.
 //
 // b.mu must be held.
 func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st controlclient.Status) {
+	if _, ok := b.setControlClientStatusPrefsLocked(c, st); ok {
+		b.setControlClientStatusNetmapLocked(c, st)
+	}
+}
+
+// setControlClientStatusPrefsLocked is the first half of handling a status
+// update from the control client. It handles errors, key expiry, auth state
+// and prefs updates, and it initializes TKA state for the (possibly new)
+// current profile. It reports whether the caller should proceed with
+// [LocalBackend.setControlClientStatusNetmapLocked], along with the prefs to
+// use for TKA sync.
+//
+// b.mu must be held.
+func (b *LocalBackend) setControlClientStatusPrefsLocked(c controlclient.Client, st controlclient.Status) (_ ipn.PrefsView, ok bool) {
 	if b.cc != c {
 		b.logf("Ignoring SetControlClientStatus from old client")
-		return
+		return ipn.PrefsView{}, false
 	}
 	if st.Err != nil {
 		if errors.Is(st.Err, io.EOF) {
 			b.logf("[v1] Received error: EOF")
-			return
+			return ipn.PrefsView{}, false
 		}
 		b.logf("Received error: %v", st.Err)
 		if vizerr, ok := vizerror.As(st.Err); ok {
@@ -1966,7 +2009,7 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 			b.setNodeRemovedLocked(true)
 			b.stateMachineLocked()
 		}
-		return
+		return ipn.PrefsView{}, false
 	}
 
 	// Track the number of calls
@@ -2107,27 +2150,50 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 
 	// initTKALocked is dependent on CurrentProfile.ID, which is initialized
 	// (for new profiles) on the first call to b.pm.SetPrefs.
+	//
+	// TODO(bradfitz): in feature/tailnetlock, do this from the extension's
+	// ProfileStateChange hook instead.
 	if err := b.initTKALocked(); err != nil {
 		b.logf("initTKALocked: %v", err)
 	}
+	if st.NetMap != nil {
+		b.capTailnetLock = st.NetMap.HasCap(nodecap.TailnetLock)
+		b.setWebClientAtomicBoolLocked(st.NetMap.AllCaps)
+	}
+	return prefs.View(), true
+}
+
+// setControlClientStatusNetmapLocked is the second half of handling a status
+// update from the control client, run after
+// [LocalBackend.setControlClientStatusPrefsLocked] and any TKA sync. It
+// applies st.NetMap (if any) and reconfigures the engine.
+//
+// b.mu may have been released since the first half ran, so this reads the
+// state it needs from b rather than having it passed in.
+//
+// b.mu must be held.
+func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client, st controlclient.Status) {
+	if b.cc != c {
+		// The client was replaced while b.mu was released. Every profile
+		// switch, logout, and profile reset goes through
+		// [LocalBackend.resetControlClientLocked], so this also catches an
+		// account change during TKA sync; don't apply the old account's
+		// netmap to the new profile.
+		b.logf("Ignoring SetControlClientStatus from old client")
+		return
+	}
+	cn := b.currentNode()
+	prefs := b.pm.CurrentPrefs()
+	oldNetMap := cn.NetMap()
 
 	// Perform all reconfiguration based on the netmap here.
 	var oldPeers []tailcfg.NodeView // set below only if hasPeerChangeWatcherLocked
 	if st.NetMap != nil {
-		b.capTailnetLock = st.NetMap.HasCap(nodecap.TailnetLock)
-		b.setWebClientAtomicBoolLocked(st.NetMap.AllCaps)
-
-		b.mu.Unlock() // respect locking rules for tkaSyncIfNeeded
-		if err := b.tkaSyncIfNeeded(st.NetMap, prefs.View()); err != nil {
-			b.logf("[v1] TKA sync error: %v", err)
-		}
-		b.mu.Lock()
-		if b.cc != c {
-			// The client was replaced (e.g. by Logout) while b.mu was released.
-			b.logf("Ignoring SetControlClientStatus from old client")
-			return
-		}
 		// b.cc is nil for a cached netmap applied by startLocked.
+		//
+		// TODO(bradfitz): move this TKA head reporting and the netmap
+		// filtering below to feature/tailnetlock behind locked ipnext hooks
+		// that take peer views, not the netmap.
 		if b.cc != nil {
 			if b.tka != nil {
 				head, err := b.tka.authority.Head().MarshalText()
@@ -2150,16 +2216,14 @@ func (b *LocalBackend) setControlClientStatusLocked(c controlclient.Client, st c
 			oldPeers = cn.Peers()
 		}
 		b.setNetMapLocked(st.NetMap)
-		b.updateFilterLocked(prefs.View())
+		b.updateFilterLocked(prefs)
 	}
 
-	// Now complete the lock-free parts of what we started while locked.
 	if st.NetMap != nil {
 		if envknob.NoLogsNoSupport() && st.NetMap.HasCap(nodecap.DataPlaneAuditLogs) {
 			msg := "tailnet requires logging to be enabled. Remove --no-logs-no-support from tailscaled command line."
 			b.health.SetLocalLogConfigHealth(errors.New(msg))
-			// Get the current prefs again, since we unlocked above.
-			prefs := b.pm.CurrentPrefs().AsStruct()
+			prefs := prefs.AsStruct()
 			prefs.WantRunning = false
 			p := prefs.View()
 			if err := b.pm.SetPrefs(p, ipn.NetworkProfile{
@@ -2600,6 +2664,9 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 	// such upsert into a NodeMutationRemove for the same node ID, so
 	// any previously-signed peer at that ID is also evicted, matching
 	// the full-netmap behavior of [tkaFilterNetmapLocked].
+	//
+	// TODO(bradfitz): make this a feature/tailnetlock hook too, alongside
+	// the full-netmap filter.
 	muts = b.tkaFilterDeltaMutsLocked(muts)
 	needsAuthReconfig := netmapDeltaNeedsAuthReconfig(cn, muts)
 
