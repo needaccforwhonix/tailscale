@@ -54,6 +54,7 @@ import (
 	"tailscale.com/types/opt"
 	"tailscale.com/util/must"
 	"tailscale.com/util/set"
+	"tailscale.com/util/syspolicy/pkey"
 )
 
 func TestMain(m *testing.M) {
@@ -209,7 +210,9 @@ func TestExpectedFeaturesLinked(t *testing.T) {
 func TestCollectPanic(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n := NewTestNode(t, env)
+	// Use userspace mode, not the Windows service: the service's crash
+	// detector reads its uploaded logs, which include the replayed panic.
+	n := NewTestNode(t, env, TUNMode(false))
 
 	// Wait for the binary to be executable, working around a
 	// mysterious ETXTBSY on GitHub Actions.
@@ -218,25 +221,21 @@ func TestCollectPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logsDir := t.TempDir()
-	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
+	// Panic once at startup, after logtail has been set up to capture
+	// stderr to its on-disk buffer.
+	cmd := exec.Command(env.daemon, "--statedir="+n.dir, "--tun=userspace-networking")
 	cmd.Env = append(os.Environ(),
 		"TS_PLEASE_PANIC=1",
 		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
+		"TS_LOGS_DIR="+n.dir,
 	)
 	got, _ := cmd.CombinedOutput() // we expect it to fail, ignore err
 	t.Logf("initial run: %s", got)
 
-	// Now we run it again, and on start, it will upload the logs to logcatcher.
-	cmd = exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
-	cmd.Env = append(os.Environ(),
-		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("cleanup failed: %v: %q", err, out)
-	}
+	// Now start it normally. On start, it uploads the previous run's logs,
+	// including the panic, to the logcatcher.
+	d := n.StartDaemon()
+	defer d.MustCleanShutdown(t)
 	if err := tstest.WaitFor(20*time.Second, func() error {
 		const sub = `panic`
 		if !n.env.LogCatcher.logsContains(mem.S(sub)) {
@@ -246,6 +245,64 @@ func TestCollectPanic(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestCleanupDoesNotUploadLogs verifies that "tailscaled --cleanup" doesn't
+// start logtail. Service managers such as systemd run it without the main
+// daemon's flags, so it can't honor --no-logs-no-support.
+// See tailscale/tailscale#22836.
+func TestCleanupDoesNotUploadLogs(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	// This node never runs as a daemon, so it doesn't need a TUN slot.
+	n := NewTestNode(t, env, TUNMode(false))
+	if err := n.awaitTailscaledRunnable(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir, "--tun=userspace-networking")
+	cmd.Env = append(os.Environ(), n.daemonEnv(runtime.GOOS)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cleanup failed: %v: %q", err, out)
+	}
+	if got := env.LogCatcher.numRequests(); got != 0 {
+		t.Errorf("logcatcher got %d requests from --cleanup; want 0; logs: %s", got, env.LogCatcher.logsString())
+	}
+	if ents, err := os.ReadDir(n.dir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, de := range ents {
+			if strings.HasPrefix(de.Name(), "tailscaled.log") {
+				t.Errorf("--cleanup created log file %q", de.Name())
+			}
+		}
+	}
+}
+
+// TestLogLineHooks checks that a node's log line hooks see its output, even as the Windows service.
+func TestLogLineHooks(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	n1 := NewTestNode(t, env)
+	started := make(chan bool, 1)
+	n1.addLogLineHook(func(line []byte) {
+		if mem.Contains(mem.B(line), mem.S("Program starting: ")) {
+			select {
+			case started <- true:
+			default:
+			}
+		}
+	})
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	select {
+	case <-started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("log line hooks never saw tailscaled's startup line")
+	}
+
+	d1.MustCleanShutdown(t)
 }
 
 func TestControlTimeLogLine(t *testing.T) {
@@ -260,9 +317,49 @@ func TestControlTimeLogLine(t *testing.T) {
 	n.AwaitRunning()
 
 	if err := tstest.WaitFor(20*time.Second, func() error {
-		const sub = `"controltime":"2020-08-03T00:00:00.000000001Z"`
+		const sub = `"controltime":"2024-01-01T00:00:00.000000001Z"`
 		if !n.env.LogCatcher.logsContains(mem.S(sub)) {
 			return fmt.Errorf("log catcher didn't see %#q; got %s", sub, n.env.LogCatcher.logsString())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestClientMetricsUploaded tests that the client metrics of the process
+// running the backend are uploaded with the logs. On Windows, that process
+// is a subprocess of the service, which is the one uploading the logs.
+func TestClientMetricsUploaded(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	env.LogCatcher.StoreRawJSON()
+	n := NewTestNode(t, env)
+
+	n.StartDaemon()
+	n.AwaitResponding()
+	n.MustUp()
+	n.AwaitRunning()
+
+	// The log lines are uploaded as JSON objects, some of which have
+	// the changed metrics encoded in the "metrics" member.
+	metricRx := regexp.MustCompile(`"metrics":"[^"]*controlclient_map_requests`)
+
+	// Metrics are only uploaded along with log lines, at most every 15 seconds
+	// in each of the processes involved, so keep logging until they show up.
+	body := must.Get(json.Marshal(struct{ Lines []string }{[]string{"waiting for metrics"}}))
+	if err := tstest.WaitFor(90*time.Second, func() error {
+		req := must.Get(http.NewRequestWithContext(t.Context(), "POST", "http://local-tailscaled.sock/localapi/v0/debug-log", bytes.NewReader(body)))
+		res, err := n.LocalClient().DoLocalRequest(req)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("debug-log: %v", res.Status)
+		}
+		if !metricRx.MatchString(n.env.LogCatcher.logsString()) {
+			return errors.New("log catcher didn't see the controlclient_map_requests metric")
 		}
 		return nil
 	}); err != nil {
@@ -537,6 +634,25 @@ func TestOneNodeUpAuth(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOneNodeUpAuthKeyPolicy(t *testing.T) {
+	tstest.Parallel(t)
+	const authKey = "opensesame"
+	env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+		control.RequireAuthKey = authKey
+	}))
+	n1 := NewTestNode(t, env)
+	n1.syspolicy = map[pkey.Key]any{pkey.AuthKey: authKey}
+
+	d1 := n1.StartDaemon()
+	n1.AwaitResponding()
+	n1.MustUp()
+
+	t.Logf("Got IP: %v", n1.AwaitIP4())
+	n1.AwaitRunning()
+
+	d1.MustCleanShutdown(t)
 }
 
 // TestRetagStaleMapRequestRace reproduces tailscale/tailscale#20365: a node
@@ -847,7 +963,7 @@ func TestOneNodeUpInterruptedDeviceApproval(t *testing.T) {
 
 func TestConfigFileAuthKey(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("a config file can't set unattended mode, so Windows drops the node to NoState; see #20751")
+		t.Skip("the Windows service gets no --config, and outside it a CLI command swaps the config's profile for the user's own; see #20871")
 	}
 	t.Parallel()
 	const authKey = "opensesame"
@@ -912,11 +1028,11 @@ func TestTwoNodes(t *testing.T) {
 		os.WriteFile("n2.log", cleanLog(n2), 0666)
 	})
 
-	if runtime.GOOS != "windows" {
-		// TODO(yaruk): the service node has no stderr to scrape the address from; see #20443.
+	// The Windows service runs tailscaled without --socks5-server.
+	if d1.svc == nil {
 		t.Logf("node1 SOCKS5 addr: %v", n1.AwaitSocksAddr(n1SocksAddrCh))
-		t.Logf("node2 SOCKS5 addr: %v", n1.AwaitSocksAddr(n2SocksAddrCh))
 	}
+	t.Logf("node2 SOCKS5 addr: %v", n1.AwaitSocksAddr(n2SocksAddrCh))
 
 	n1.AwaitListening()
 	t.Logf("n1 is listening")
@@ -1385,11 +1501,65 @@ func TestOneNodeUpWindowsStyle(t *testing.T) {
 	d1.MustCleanShutdown(t)
 }
 
+// TestUnattendedModeOn checks that --unattended keeps a Windows node connected after the CLI exits.
+func TestUnattendedModeOn(t *testing.T) {
+	env, n1, d1 := startUnattendedModeNode(t)
+	n1.MustUp("--unattended=true")
+
+	stayed := regexp.MustCompile(`client disconnected \(.*\): staying on profile `)
+	disconnects := regexp.MustCompile(`client disconnected .*`)
+	if err := tstest.WaitFor(20*time.Second, func() error {
+		logs := env.LogCatcher.logsString()
+		if !stayed.MatchString(logs) {
+			return fmt.Errorf("want a log line matching %#q, got %q", stayed, disconnects.FindAllString(logs, -1))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := env.Control.InServeMap(); n == 0 {
+		t.Fatalf("no control connection after the CLI exited: in serve map = %d; want 1", n)
+	}
+
+	d1.MustCleanShutdown(t)
+}
+
+// TestUnattendedModeOff checks that a Windows node with no GUI disconnects once the CLI exits.
+func TestUnattendedModeOff(t *testing.T) {
+	env, n1, d1 := startUnattendedModeNode(t)
+	n1.MustUp("--unattended=false")
+
+	if err := tstest.WaitFor(20*time.Second, func() error {
+		if n := env.Control.InServeMap(); n != 0 {
+			return fmt.Errorf("in serve map = %d; want 0", n)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("control connection left open after the CLI exited: %v", err)
+	}
+
+	d1.MustCleanShutdown(t)
+}
+
+// startUnattendedModeNode starts a node that acts as Windows, so the tests run on every platform.
+func startUnattendedModeNode(t *testing.T) (*TestEnv, *TestNode, *Daemon) {
+	t.Helper()
+	if !*windowsUnattended {
+		t.Skip("tests unattended mode with no GUI attached (re-run with --windows-unattended)")
+	}
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	n1 := NewTestNode(t, env)
+	n1.upFlagGOOS = "windows"
+	d1 := n1.StartDaemonAsIPNGOOS("windows")
+	n1.AwaitResponding()
+	return env, n1, d1
+}
+
 // TestClientSideJailing tests that when one node is jailed for another, the
 // jailed node cannot initiate connections to the other node however the other
 // node can initiate connections to the jailed node.
 func TestClientSideJailing(t *testing.T) {
-	flakytest.Mark(t, "https://github.com/tailscale/tailscale/issues/17419")
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
 	registerNode := func() (*TestNode, key.NodePublic) {
@@ -1446,17 +1616,30 @@ func TestClientSideJailing(t *testing.T) {
 		},
 	}
 
-	testDial := func(t *testing.T, lc *local.Client, ip netip.Addr, port uint16, shouldFail bool) {
-		t.Helper()
+	dialOnce := func(lc *local.Client, ip netip.Addr, port uint16) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		c, err := lc.DialTCP(ctx, ip.String(), port)
-		failed := err != nil
-		if failed != shouldFail {
-			t.Errorf("failed = %v; want %v", failed, shouldFail)
+		if err != nil {
+			return err
 		}
-		if c != nil {
-			c.Close()
+		c.Close()
+		return nil
+	}
+	testDial := func(t *testing.T, lc *local.Client, ip netip.Addr, port uint16, shouldFail bool) {
+		t.Helper()
+		if shouldFail {
+			if err := dialOnce(lc, ip, port); err == nil {
+				t.Errorf("dial %v succeeded; want failure", ip)
+			}
+			return
+		}
+		// Peer paths arrive asynchronously and WireGuard only retries
+		// a dropped handshake after 5s, so retry.
+		if err := tstest.WaitFor(20*time.Second, func() error {
+			return dialOnce(lc, ip, port)
+		}); err != nil {
+			t.Errorf("dial %v: %v; want success", ip, err)
 		}
 	}
 

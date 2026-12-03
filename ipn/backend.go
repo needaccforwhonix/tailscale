@@ -6,6 +6,7 @@ package ipn
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -384,13 +385,19 @@ type Notify struct {
 	// a continuous view of node state without fetching the netmap.
 	InitialStatus *ipnstate.Status `json:",omitzero"`
 
-	// NodeGUIVisibility, when non-nil, is a complete snapshot of GUI
-	// visibility state for the current node and peers, keyed by stable node ID.
-	// It is sent to watchers that requested [NotifySysPolicyChanges]. Clients
-	// should replace their previous visibility state with this map.
+	// NodeGUIVisibility, when non-empty, lists the nodes that GUI clients
+	// should hide, keyed by stable node ID, among the nodes this Notify
+	// covers: all nodes if it carries [Notify.Policy] (initially and on
+	// policy change), or the peers in [Notify.PeersChanged] otherwise.
+	// Covered nodes absent from the map are visible, so a Notify carrying
+	// Policy replaces any previously received visibility state, while one
+	// carrying PeersChanged updates it for the changed peers only.
+	//
+	// It is populated for watchers that requested [NotifySysPolicyChanges];
+	// incremental updates additionally require [NotifyPeerChanges].
 	//
 	// This is presentation metadata only. Nodes remain present in status,
-	// peer notifications, åand the underlying netmap.
+	// peer notifications, and the underlying netmap.
 	NodeGUIVisibility map[tailcfg.StableNodeID]NodeGUIVisibility `json:",omitzero"`
 
 	// PeerChangedPatch, if non-empty, lists narrow per-field peer patches
@@ -585,6 +592,11 @@ type PeerState struct {
 	// so a later subscriber's initial snapshot reflects the true transition
 	// time rather than the subscription time.
 	PeerWireGuardStateAt time.Time
+}
+
+// IsZero reports whether no field of n is set.
+func (n Notify) IsZero() bool {
+	return reflect.ValueOf(n).IsZero()
 }
 
 func (n Notify) String() string {

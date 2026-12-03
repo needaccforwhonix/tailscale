@@ -516,7 +516,11 @@ func run() (err error) {
 	}
 
 	var publicLogID logid.PublicID
-	if buildfeatures.HasLogTail {
+	// Don't start logtail for --cleanup. It only tears down local DNS and
+	// router state, and service managers (e.g. systemd's ExecStopPost) run
+	// it without the flags given to the main daemon, so it wouldn't see
+	// --no-logs-no-support. See tailscale/tailscale#22836.
+	if buildfeatures.HasLogTail && !args.cleanUp {
 		logpolicy.GetLogTarget.Set(func() string {
 			target, _ := sys.PolicyClientOrDefault().GetString(pkey.LogTarget, "")
 			return target
@@ -777,6 +781,7 @@ func getLocalBackend(ctx context.Context, logf logger.Logf, logID logid.PublicID
 	lb.SetVarRoot(opts.VarRoot)
 	if logPol != nil {
 		lb.SetLogFlusher(logPol.Logtail.StartFlush)
+		lb.SetLogUploader(logPol.Logtail)
 	}
 	if root := lb.TailscaleVarRoot(); root != "" {
 		dnsfallback.SetCachePath(filepath.Join(root, "derpmap.cached.json"), logf)

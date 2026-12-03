@@ -665,10 +665,10 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 	if c.lastProbe.After(now.Add(-5*time.Second)) && !haveRecentPMP && !haveRecentPCP {
 		c.mu.Unlock()
 		// fallback to UPnP portmapping
+		c.vlogf("attempting fallback to UPnP due to no PCP and PMP failed")
 		if external, ok := c.getUPnPPortMapping(ctx, gw, internalAddr, prevPort); ok {
 			return nil, external, nil
 		}
-		c.vlogf("fallback to UPnP due to no PCP and PMP failed")
 		return nil, netip.AddrPort{}, NoMappingError{ErrNoPortMappingServices}
 	}
 
@@ -735,6 +735,7 @@ func (c *Client) createOrGetMapping(ctx context.Context) (mapping mapping, exter
 				return nil, netip.AddrPort{}, err
 			}
 			// fallback to UPnP portmapping
+			c.vlogf("attempting fallback to UPnP due to timeout")
 			if mapping, ok := c.getUPnPPortMapping(ctx, gw, internalAddr, prevPort); ok {
 				return nil, mapping, nil
 			}
@@ -903,6 +904,7 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 	}
 	defer func() {
 		if err == nil {
+			probeResultMetric(res).Add(1)
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			c.lastProbe = time.Now()
@@ -911,7 +913,7 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 
 	uc, err := c.listenPacket(context.Background(), "udp4", ":0")
 	if err != nil {
-		c.logf("ProbePCP: %v", err)
+		c.logf("Probe: %v", err)
 		return res, err
 	}
 	defer uc.Close()
@@ -1071,7 +1073,7 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 		ip := src.Addr().Unmap()
 
 		handleUPnPResponse := func() {
-			metricUPnPResponse.Add(1)
+			metricUPnPResponse.Add(1) // count includes responses on alternate port
 
 			if ip != gw {
 				// https://github.com/tailscale/tailscale/issues/5502
@@ -1117,6 +1119,10 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 					pcpHeard = true
 					c.mu.Lock()
 					c.maybeInvalidatePCPMappingLocked(pres.Epoch) // must be before we write to c.pcp*
+					// TODO(fmarier): pcpSawTime is set even for errors that won't go away, like
+					// pcpCodeNotAuthorized. This makes the next Probe report PCP as available without
+					// checking again. We should only set it on pcpCodeOK and temporary errors like
+					// pcpCodeNetworkFailure (tailscale/corp#52346).
 					c.pcpSawTime = time.Now()
 					c.pcpLastEpoch = pres.Epoch
 					c.mu.Unlock()
@@ -1137,11 +1143,38 @@ func (c *Client) Probe(ctx context.Context) (res portmappertype.ProbeResult, err
 						res.PCP = false
 						metricPCPAddressMismatch.Add(1)
 						continue
+					case pcpCodeUnsupportedVersion:
+						// TODO(fmarier): this is a PCP-only server rejecting our NAT-PMP
+						// request, so we should remember that NAT-PMP is not supported and
+						// continue (#21799).
+						metricPCPUnsupportedVersion.Add(1)
+					case pcpCodeMalformedRequest:
+						metricPCPMalformedRequest.Add(1)
+					case pcpCodeUnsupportedOpcode:
+						metricPCPUnsupportedOpcode.Add(1)
+					case pcpCodeUnsupportedOption:
+						metricPCPUnsupportedOption.Add(1)
+					case pcpCodeMalformedOption:
+						metricPCPMalformedOption.Add(1)
+					case pcpCodeNetworkFailure:
+						metricPCPNetworkFailure.Add(1)
+					case pcpCodeNoResources:
+						metricPCPNoResources.Add(1)
+					case pcpCodeUnsupportedProtocol:
+						metricPCPUnsupportedProtocol.Add(1)
+					case pcpCodeUserExceededQuota:
+						metricPCPUserExceededQuota.Add(1)
+					case pcpCodeCannotProvideExternal:
+						metricPCPCannotProvideExternal.Add(1)
+					case pcpCodeExcessiveRemotePeers:
+						metricPCPExcessiveRemotePeers.Add(1)
 					default:
-						// Fall through to unexpected log line.
+						metricPCPUnhandledResponseCode.Add(1)
 					}
+					// Fall through to unexpected log line.
+				} else {
+					metricPCPUnhandledOpcode.Add(1)
 				}
-				metricPCPUnhandledResponseCode.Add(1)
 				c.logf("unexpected PCP probe response: %+v", pres)
 			}
 			if pres, ok := parsePMPResponse(buf[:n]); ok {
@@ -1255,7 +1288,7 @@ var uPnPIGDPacket = []byte("M-SEARCH * HTTP/1.1\r\n" +
 	"MAN: \"ssdp:discover\"\r\n" +
 	"MX: 2\r\n\r\n")
 
-// PCP/PMP metrics
+// PCP/PMP Probe metrics
 var (
 	// metricPXPResponse counts the number of times we received a PMP/PCP response.
 	metricPXPResponse = clientmetric.NewCounter("portmap_pxp_response")
@@ -1279,6 +1312,54 @@ var (
 	// we received an (as yet) unhandled PCP result code.
 	metricPCPUnhandledResponseCode = clientmetric.NewCounter("portmap_pcp_unhandled_response_code")
 
+	// metricPCPUnhandledOpcode counts the number of times
+	// we received an unhandled PCP opcode.
+	metricPCPUnhandledOpcode = clientmetric.NewCounter("portmap_pcp_unhandled_opcode")
+
+	// metricPCPUnsupportedVersion counts the number of times
+	// we received a PCP unsupported version result code.
+	metricPCPUnsupportedVersion = clientmetric.NewCounter("portmap_pcp_unsupported_version")
+
+	// metricPCPMalformedRequest counts the number of times
+	// we received a PCP malformed request result code.
+	metricPCPMalformedRequest = clientmetric.NewCounter("portmap_pcp_malformed_request")
+
+	// metricPCPUnsupportedOpcode counts the number of times
+	// we received a PCP unsupported opcode result code.
+	metricPCPUnsupportedOpcode = clientmetric.NewCounter("portmap_pcp_unsupported_opcode")
+
+	// metricPCPUnsupportedOption counts the number of times
+	// we received a PCP unsupported option result code.
+	metricPCPUnsupportedOption = clientmetric.NewCounter("portmap_pcp_unsupported_option")
+
+	// metricPCPMalformedOption counts the number of times
+	// we received a PCP malformed option result code.
+	metricPCPMalformedOption = clientmetric.NewCounter("portmap_pcp_malformed_option")
+
+	// metricPCPNetworkFailure counts the number of times
+	// we received a PCP network failure result code.
+	metricPCPNetworkFailure = clientmetric.NewCounter("portmap_pcp_network_failure")
+
+	// metricPCPNoResources counts the number of times
+	// we received a PCP no resources result code.
+	metricPCPNoResources = clientmetric.NewCounter("portmap_pcp_no_resources")
+
+	// metricPCPUnsupportedProtocol counts the number of times
+	// we received a PCP unsupported protocol result code.
+	metricPCPUnsupportedProtocol = clientmetric.NewCounter("portmap_pcp_unsupported_protocol")
+
+	// metricPCPUserExceededQuota counts the number of times
+	// we received a PCP user exceeded quota result code.
+	metricPCPUserExceededQuota = clientmetric.NewCounter("portmap_pcp_user_exceeded_quota")
+
+	// metricPCPCannotProvideExternal counts the number of times
+	// we received a PCP cannot provide external result code.
+	metricPCPCannotProvideExternal = clientmetric.NewCounter("portmap_pcp_cannot_provide_external")
+
+	// metricPCPExcessiveRemotePeers counts the number of times
+	// we received a PCP excessive remote peers result code.
+	metricPCPExcessiveRemotePeers = clientmetric.NewCounter("portmap_pcp_excessive_remote_peers")
+
 	// metricPMPSent counts the number of times we sent a PMP request.
 	metricPMPSent = clientmetric.NewCounter("portmap_pmp_sent")
 
@@ -1295,19 +1376,19 @@ var (
 	metricPMPUnhandledResponseCode = clientmetric.NewCounter("portmap_pmp_unhandled_response_code")
 
 	// metricPMPOutOfResources counts the number of times
-	// we received a PCP out of resources result code.
+	// we received a PMP out of resources result code.
 	metricPMPOutOfResources = clientmetric.NewCounter("portmap_pmp_out_of_resources")
 
 	// metricPMPNetworkFailure counts the number of times
-	// we received a PCP network failure result code.
+	// we received a PMP network failure result code.
 	metricPMPNetworkFailure = clientmetric.NewCounter("portmap_pmp_network_failure")
 
 	// metricPMPNotAuthorized counts the number of times
-	// we received a PCP not authorized result code.
+	// we received a PMP not authorized result code.
 	metricPMPNotAuthorized = clientmetric.NewCounter("portmap_pmp_not_authorized")
 )
 
-// UPnP metrics
+// UPnP Probe metrics
 var (
 	// metricUPnPSent counts the number of times we sent a UPnP request.
 	metricUPnPSent = clientmetric.NewCounter("portmap_upnp_sent")
@@ -1357,6 +1438,58 @@ var (
 	// we received a UPnP response with a new meta.
 	metricUPnPUpdatedMeta = clientmetric.NewCounter("portmap_upnp_updated_meta")
 )
+
+// Probe result metrics
+var (
+	// metricProbeNone counts the number of times Probe found no port
+	// mapping services.
+	metricProbeNone = clientmetric.NewCounter("portmap_probe_none")
+
+	// metricProbePMP counts the number of times Probe found only PMP.
+	metricProbePMP = clientmetric.NewCounter("portmap_probe_pmp")
+
+	// metricProbePCP counts the number of times Probe found only PCP.
+	metricProbePCP = clientmetric.NewCounter("portmap_probe_pcp")
+
+	// metricProbeUPnP counts the number of times Probe found only UPnP.
+	metricProbeUPnP = clientmetric.NewCounter("portmap_probe_upnp")
+
+	// metricProbePMPPCP counts the number of times Probe found PMP and PCP,
+	// but not UPnP.
+	metricProbePMPPCP = clientmetric.NewCounter("portmap_probe_pmp_pcp")
+
+	// metricProbePMPUPnP counts the number of times Probe found PMP and
+	// UPnP, but not PCP.
+	metricProbePMPUPnP = clientmetric.NewCounter("portmap_probe_pmp_upnp")
+
+	// metricProbePCPUPnP counts the number of times Probe found PCP and
+	// UPnP, but not PMP.
+	metricProbePCPUPnP = clientmetric.NewCounter("portmap_probe_pcp_upnp")
+
+	// metricProbePMPPCPUPnP counts the number of times Probe found PMP, PCP
+	// and UPnP.
+	metricProbePMPPCPUPnP = clientmetric.NewCounter("portmap_probe_pmp_pcp_upnp")
+)
+
+func probeResultMetric(res portmappertype.ProbeResult) *clientmetric.Metric {
+	switch res {
+	case portmappertype.ProbeResult{PMP: true}:
+		return metricProbePMP
+	case portmappertype.ProbeResult{PCP: true}:
+		return metricProbePCP
+	case portmappertype.ProbeResult{UPnP: true}:
+		return metricProbeUPnP
+	case portmappertype.ProbeResult{PMP: true, PCP: true}:
+		return metricProbePMPPCP
+	case portmappertype.ProbeResult{PMP: true, UPnP: true}:
+		return metricProbePMPUPnP
+	case portmappertype.ProbeResult{PCP: true, UPnP: true}:
+		return metricProbePCPUPnP
+	case portmappertype.ProbeResult{PMP: true, PCP: true, UPnP: true}:
+		return metricProbePMPPCPUPnP
+	}
+	return metricProbeNone
+}
 
 // UPnP error metric that's keyed by code; lazily registered on first read
 var (

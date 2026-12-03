@@ -33,6 +33,7 @@ import (
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/ipset"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/net/sockstats"
@@ -46,6 +47,7 @@ import (
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/checkchange"
 	"tailscale.com/util/clientmetric"
@@ -140,6 +142,7 @@ type userspaceEngine struct {
 	closing        bool             // Close was called (even if we're still closing)
 	statusCallback StatusCallback
 	endpoints      []tailcfg.Endpoint
+	lastStatusAsOf time.Time                           // AsOf of the last status from getStatus
 	pendOpen       map[flowtrackTuple]*pendingOpenFlow // see pendopen.go
 
 	// pongCallback is the map of response handlers waiting for disco or TSMP
@@ -267,6 +270,18 @@ type Config struct {
 	// WireGuard. The pkt slice is borrowed and must be copied if
 	// the callee needs to retain it.
 	OnDERPRecv func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) (handled bool)
+
+	// TestOnlyPacketListener, if non-nil, creates magicsock's UDP sockets
+	// instead of the OS. It's for tests that run the engine on an
+	// in-memory network, such as [tailscale.com/net/memnet.Network], in a
+	// [testing/synctest] bubble. See
+	// [magicsock.Options.TestOnlyPacketListener].
+	TestOnlyPacketListener nettype.PacketListener
+
+	// TestOnlyDERPDialer, if non-nil, dials magicsock's TCP connections to
+	// DERP servers instead of the OS. It's the TCP counterpart to
+	// TestOnlyPacketListener. See [magicsock.Options.TestOnlyDERPDialer].
+	TestOnlyDERPDialer netx.DialFunc
 }
 
 // NewFakeUserspaceEngine returns a new userspace engine for testing.
@@ -430,6 +445,7 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		EventBus:       e.eventBus,
 		Logf:           logf,
 		Port:           conf.ListenPort,
+		UDPSockets:     envknob.MaxQueues(), // in sync with tun queues
 		EndpointsFunc:  endpointsFn,
 		DERPActiveFunc: e.RequestStatus,
 		IdleFunc:       e.tundev.IdleDuration,
@@ -442,6 +458,9 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		PeerByKeyFunc:  e.PeerByKey,
 		ForceDiscoKey:  conf.ForceDiscoKey,
 		OnDERPRecv:     conf.OnDERPRecv,
+
+		TestOnlyPacketListener: conf.TestOnlyPacketListener,
+		TestOnlyDERPDialer:     conf.TestOnlyDERPDialer,
 	}
 	var err error
 	e.magicConn, err = magicsock.NewConn(magicsockOpts)
@@ -1043,9 +1062,17 @@ func (e *userspaceEngine) getStatus() (*Status, error) {
 	// (See comment in userspaceEngine's declaration.)
 	derpConns := e.magicConn.DERPs()
 
+	// Stamp AsOf when endpoints are read, strictly increasing, so the
+	// status consumer's AsOf ordering check discards any status carrying
+	// stale endpoints, even with coarse clocks.
 	e.mu.Lock()
 	closing := e.closing
 	localAddrs := slices.Clone(e.endpoints)
+	asOf := time.Now()
+	if !asOf.After(e.lastStatusAsOf) {
+		asOf = e.lastStatusAsOf.Add(1)
+	}
+	e.lastStatusAsOf = asOf
 	e.mu.Unlock()
 
 	if closing {
@@ -1071,7 +1098,7 @@ func (e *userspaceEngine) getStatus() (*Status, error) {
 	}
 
 	return &Status{
-		AsOf:       time.Now(),
+		AsOf:       asOf,
 		LocalAddrs: localAddrs,
 		Peers:      peers,
 		DERPs:      derpConns,

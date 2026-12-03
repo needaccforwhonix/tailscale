@@ -283,6 +283,11 @@ func useAmbientCaps() bool {
 
 var forceIPCommand = envknob.RegisterBool("TS_DEBUG_USE_IP_COMMAND")
 
+// disableSrcValidMark, if true, disables setting
+// net.ipv4.conf.all.src_valid_mark=1, which is normally enabled along with the
+// connmark-based rp_filter workaround.
+var disableSrcValidMark = envknob.RegisterBool("TS_DEBUG_DISABLE_SRC_VALID_MARK")
+
 // useIPCommand reports whether r should use the "ip" command (or its
 // fake commandRunner for tests) instead of netlink.
 func (r *linuxRouter) useIPCommand() bool {
@@ -488,20 +493,36 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 	// isn't desired and that we don't already track (prevAddrs). Like cidrDiff,
 	// this trusts cfg.LocalAddrs to be authoritative. See #19974.
 	//
+	// The sweep leaves cfg.ServiceAddrs alone. An operator serving a Tailscale
+	// Service in TUN mode may assign its addresses to the tunnel interface.
+	// The sweep is also skipped while cfg.LocalAddrs is empty, such as after
+	// "tailscale down". That config carries no ServiceAddrs, so the sweep
+	// could not tell a Service address from a stale one. The next Set with
+	// addresses runs the sweep again.
+	//
 	// TODO(bcreane): a late orphan with no config change -- IPv6 becoming
 	// available, or an external re-add -- isn't caught here; re-run this sweep on
 	// netmon.ChangeDelta to handle it. See tailscale/corp#43882.
 	wantAddrs := set.SetOf(cfg.LocalAddrs)
-	if r.lastScanAddrs == nil || !r.lastScanAddrs.Equal(wantAddrs) {
+	if len(cfg.LocalAddrs) == 0 {
+		r.lastScanAddrs = nil
+	} else if r.lastScanAddrs == nil || !r.lastScanAddrs.Equal(wantAddrs) {
 		if ifaceAddrs, err := r.tailscaleInterfaceAddrs(); err != nil {
 			r.logf("router: enumerating interface addresses failed, skipping orphan cleanup: %v", err)
 		} else {
 			r.lastScanAddrs = wantAddrs
 			kernelAddrs := r.deletableAddrs(ifaceAddrs)
+			serviceAddrs := make(set.Set[netip.Addr], len(cfg.ServiceAddrs))
+			for _, p := range cfg.ServiceAddrs {
+				serviceAddrs.Add(p.Addr())
+			}
 			var removed []netip.Prefix
 			for p := range orphanedAddrs(kernelAddrs, cfg.LocalAddrs) {
 				if prevAddrs[p] {
 					continue // an address we were tracking; cidrDiff already handled it
+				}
+				if serviceAddrs.Contains(p.Addr()) {
+					continue // assigned by the operator for a Service; not ours to remove
 				}
 				if err := r.delAddress(p); err != nil {
 					r.logf("router: removing stale address %v from %s failed: %v", p, r.tunname, err)
@@ -570,7 +591,9 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
 		// connmark restore in mangle/PREROUTING is ineffective — rp_filter
 		// does its routing lookup with fwmark=0, ignoring the restored
 		// bypass mark, and drops reply packets as martians.
-		if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
+		if disableSrcValidMark() {
+			r.logf("skipping src_valid_mark sysctl (disabled via TS_DEBUG_DISABLE_SRC_VALID_MARK)")
+		} else if err := writeSysctl("net.ipv4.conf.all.src_valid_mark", "1"); err != nil {
 			r.logf("warning: failed to enable src_valid_mark: %v", err)
 		}
 	default:
@@ -1406,7 +1429,7 @@ func (r *linuxRouter) enableIPForwarding() {
 }
 
 func writeSysctl(key, val string) error {
-	fn := "/proc/sys/" + strings.Replace(key, ".", "/", -1)
+	fn := "/proc/sys/" + strings.ReplaceAll(key, ".", "/")
 	if err := os.WriteFile(fn, []byte(val), 0644); err != nil {
 		return fmt.Errorf("sysctl(%v=%v): %v", key, val, err)
 	}
